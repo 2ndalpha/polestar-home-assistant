@@ -217,3 +217,132 @@ class TestLoginComplete2fa:
 
         with pytest.raises(UpdateFailed, match="2FA verification failed"):
             api.login_complete_2fa(session_state, "wrong_code")
+
+
+# -- Keycloak (auth.polestar.com) login, used by Polestar ID since 2026-11-26 --
+
+_KC_ACTION = (
+    "https://auth.polestar.com/realms/polestar/login-actions/authenticate"
+    "?session_code=SC&amp;execution=EX&amp;client_id=volvocars-pingfederate-client"
+)
+
+
+def _kc_html(page_id: str, action: str = _KC_ACTION, extra: str = "") -> str:
+    return (
+        "<script>const kcContext = {"
+        f'"pageId": "{page_id}", "url": {{"loginAction": "{action}"}}{extra}'
+        "};</script>"
+    )
+
+
+def _resp(status=200, text="", location=None, url="https://auth.polestar.com/realms/x"):
+    resp = MagicMock()
+    resp.status_code = status
+    resp.text = text
+    resp.url = url
+    resp.headers = {"Location": location} if location else {}
+    resp.raise_for_status = MagicMock()
+    resp.json = MagicMock(return_value=_TOKEN_RESPONSE)
+    return resp
+
+
+class TestKeycloakLogin:
+    """Login through the Keycloak realm that Polestar ID now redirects to."""
+
+    def _session(self, posts, gets=()):
+        session = MagicMock()
+        get_queue = [_resp(text=_kc_html("login")), *gets]
+        session.get = MagicMock(side_effect=get_queue)
+        session.post = MagicMock(side_effect=posts)
+        return session
+
+    def _run(self, session, fn, *args):
+        api = PolestarAPI(client_id="c", redirect_uri="polestar-explore://explore.polestar.com")
+        mock_path = "custom_components.polestar_soc.coordinator.requests.Session"
+        with patch(mock_path, return_value=session):
+            return api, getattr(api, fn)(*args)
+
+    def test_no_2fa_follows_redirects_to_code(self):
+        session = self._session(
+            posts=[
+                _resp(302, location="https://polestarid.eu.polestar.com/as/x/resume"),
+                _resp(),  # token exchange
+            ],
+            gets=[_resp(302, location="polestar-explore://explore.polestar.com?code=KC_CODE")],
+        )
+        api, result = self._run(session, "login_start_2fa", "u@test.com", "pw")
+
+        assert result["access_token"] == "pccs_access_tok"
+        cred_call = session.post.call_args_list[0]
+        assert cred_call.args[0] == _KC_ACTION.replace("&amp;", "&")
+        assert cred_call.kwargs["data"]["username"] == "u@test.com"
+        assert cred_call.kwargs["data"]["password"] == "pw"
+        token_call = session.post.call_args_list[1]
+        assert token_call.kwargs["data"]["code"] == "KC_CODE"
+        # The app-scheme redirect URI is never fetched
+        assert session.get.call_count == 2
+
+    def test_broker_callback_code_is_not_ours(self):
+        """Keycloak's code for Polestar ID's broker callback must be followed, not used."""
+        broker = "https://polestarid.eu.polestar.com/sp/x/oidc/cb?code=BROKER&state=S"
+        session = self._session(
+            posts=[_resp(302, location=broker), _resp()],
+            gets=[
+                _resp(302, location="https://polestarid.eu.polestar.com/as/x/resume"),
+                _resp(302, location="polestar-explore://explore.polestar.com?code=FINAL"),
+            ],
+        )
+        self._run(session, "login_start_2fa", "u@test.com", "pw")
+        assert session.get.call_args_list[1].args[0] == broker
+        assert session.post.call_args_list[1].kwargs["data"]["code"] == "FINAL"
+
+    def test_plain_http_redirect_is_upgraded(self):
+        session = self._session(
+            posts=[_resp(302, location="http://polestarid.eu.polestar.com/as/x/resume"), _resp()],
+            gets=[_resp(302, location="polestar-explore://explore.polestar.com?code=C")],
+        )
+        self._run(session, "login_start_2fa", "u@test.com", "pw")
+        assert session.get.call_args_list[1].args[0].startswith("https://polestarid")
+
+    def test_invalid_credentials(self):
+        page = _kc_html("login", extra=', "message": {"summary": "Invalid username or password."}')
+        session = self._session(posts=[_resp(200, text=page)])
+        with pytest.raises(ConfigEntryAuthFailed):
+            self._run(session, "login_start_2fa", "u@test.com", "bad")
+
+    def test_keycloak_otp_page_then_code(self):
+        otp_action = "https://auth.polestar.com/realms/polestar/login-actions/authenticate?x=OTP"
+        session = self._session(posts=[_resp(200, text=_kc_html("login-otp.ftl", otp_action))])
+        _, result = self._run(session, "login_start_2fa", "u@test.com", "pw")
+
+        assert result["needs_otp"] is True
+        state = result["_session_state"]
+        assert state["otp_resume"] == otp_action
+
+        session.post = MagicMock(
+            side_effect=[
+                _resp(302, location="polestar-explore://explore.polestar.com?code=OTP_CODE"),
+                _resp(),  # token exchange
+            ]
+        )
+        api = PolestarAPI(client_id="c", redirect_uri="polestar-explore://explore.polestar.com")
+        tokens = api.login_complete_2fa(state, "123456")
+
+        assert tokens["access_token"] == "pccs_access_tok"
+        otp_call = session.post.call_args_list[0]
+        assert otp_call.args[0] == otp_action
+        assert otp_call.kwargs["data"]["otp"] == "123456"
+        assert session.post.call_args_list[1].kwargs["data"]["code"] == "OTP_CODE"
+
+    def test_pingfederate_otp_after_keycloak(self):
+        """Keycloak hands back to Polestar ID, which still asks for its own 2SV code."""
+        session = self._session(
+            posts=[_resp(302, location="https://polestarid.eu.polestar.com/as/x/resume")],
+            gets=[_resp(200, text=_OTP_CHALLENGE_HTML, url="https://polestarid.eu.polestar.com/")],
+        )
+        _, result = self._run(session, "login_start_2fa", "u@test.com", "pw")
+
+        assert result["needs_otp"] is True
+        assert result["_session_state"]["otp_resume"].endswith(
+            "/as/otp789/resume/as/authorization.ping"
+        )
